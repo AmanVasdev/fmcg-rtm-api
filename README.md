@@ -17,14 +17,15 @@ Pydantic · Pytest · psycopg 3**.
 3. [Architecture and OOP design](#architecture-and-oop-design)
 4. [Database design](#database-design)
 5. [Configuration](#configuration)
-6. [Migrations and seed data](#migrations-and-seed-data)
-7. [Running the API](#running-the-api)
-8. [API reference](#api-reference)
-9. [Transactions, locking and concurrency](#transactions-locking-and-concurrency)
-10. [Query efficiency (no N+1)](#query-efficiency-no-n1)
-11. [Error handling](#error-handling)
-12. [Testing](#testing)
-13. [Assumptions and limitations](#assumptions-and-limitations)
+6. [Dependencies and justifications](#dependencies-and-justifications)
+7. [Migrations and seed data](#migrations-and-seed-data)
+8. [Running the API](#running-the-api)
+9. [API reference](#api-reference)
+10. [Transactions, locking and concurrency](#transactions-locking-and-concurrency)
+11. [Query efficiency (no N+1)](#query-efficiency-no-n1)
+12. [Error handling](#error-handling)
+13. [Testing](#testing)
+14. [Assumptions and limitations](#assumptions-and-limitations)
 
 ---
 
@@ -232,6 +233,23 @@ Every repository receives a `Session` and exposes intent-revealing methods
 (`get_for_rep_and_day`, `lock_by_skus`, `exists_for_window`, ...). Services do
 not write SQL, and routes do not touch repositories.
 
+### Step-by-step implementation approach
+
+1. **Configuration and persistence foundation** — settings, engine/session
+   management, and stable domain error types.
+2. **Schema** — eight SQLAlchemy models and one Alembic migration; primary keys,
+   foreign keys, unique constraints, checks, and indexes live in the database.
+3. **Data access** — repositories for each aggregate, including batched reads
+   and locking queries, so services never contain SQL.
+4. **Domain services** — `BeatPlannerService`, `GeofenceValidator`,
+   `VisitService`, and `OrderService`.
+5. **HTTP layer** — thin versioned routes, dependency injection, OpenAPI
+   metadata, and central error handlers.
+6. **Seed data** — one idempotent command that applies migrations and inserts
+   the required demo data.
+7. **Tests** — unit tests for the Haversine math and PostgreSQL integration
+   tests for every endpoint, rollback path, and the concurrency guarantee.
+
 ---
 
 ## Database design
@@ -306,6 +324,29 @@ All settings come from environment variables (optionally via `.env`).
 | `GEOFENCE_RADIUS_METERS` | no | `500` | Maximum allowed check-in distance |
 
 No credentials are hard-coded. `.env` is ignored by Git.
+
+---
+
+## Dependencies and justifications
+
+| Dependency | Role | Why it was chosen |
+|---|---|---|
+| **FastAPI** | HTTP framework | Typed routing, dependency injection, request validation integration, and generated Swagger/OpenAPI documentation with little boilerplate. |
+| **SQLAlchemy 2.0** | ORM and SQL toolkit | Explicit transactions, `SELECT ... FOR UPDATE`, typed ORM models, and clean separation between repositories and services. |
+| **Alembic** | Migrations | Versioned, repeatable schema creation; the schema is never created with `create_all()`. |
+| **psycopg 3** (`psycopg[binary]`) | PostgreSQL driver | Modern PostgreSQL driver with SQLAlchemy 2 support and no separate client-library install. |
+| **Pydantic v2** | Request/response validation | Enforces quantity bounds, coordinate ranges, and duplicate-SKU consolidation before services run. |
+| **pydantic-settings** | Configuration | Environment-driven settings with validation; keeps credentials out of source files. |
+| **Uvicorn** | ASGI server | Runs the FastAPI application locally and in deployment. |
+| **Pytest** | Test runner | Clear fixtures and parametrisation for unit and integration tests. |
+| **HTTPX** | Test client transport | Required by FastAPI/Starlette's `TestClient` for in-process HTTP tests. |
+| **Ruff** | Lint/format (dev tool) | Fast, single-tool linting and formatting; invoked with `uvx`, so it is not a runtime dependency. |
+| **PostgreSQL 16 (Docker image)** | Local database | Matches the target database and provides real transactions, row locks, and constraints for tests. |
+
+Deliberately **not** installed: GIS/mapping libraries (the Haversine formula is
+implemented directly), authentication/RBAC libraries (out of scope), background
+queue clients (out of scope), and LLM SDKs (the optional `parse-note` endpoint is
+not implemented).
 
 ---
 
@@ -696,7 +737,8 @@ uv run pytest -v
 Coverage includes:
 
 - Haversine math (zero distance, 1° latitude, Delhi–Mumbai, symmetry).
-- Geofence validator accept/reject.
+- Geofence validator accept/reject, including the inclusive 500 m boundary
+  (500.0 m accepted, 500.01 m rejected).
 - Outlet nearest-to-farthest sorting, no-origin behaviour, missing rep,
   no-beat payload, invalid coordinates.
 - Successful check-in, within-radius check-in, >500 m rejection, unassigned rep,
@@ -712,7 +754,7 @@ Coverage includes:
 **Observed result (local PostgreSQL integration run):**
 
 ```
-34 passed, 1 warning in 1.33s
+36 passed, 1 warning
 ```
 
 The warning is Starlette's upstream deprecation notice about `httpx` in
